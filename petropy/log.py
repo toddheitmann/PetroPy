@@ -2251,8 +2251,8 @@ class Log(LASFile):
         ### since parameters depend on calculated values ###
 
         if buckles_parameter < 0:
-            buckles_parameter=np.mean(self['PHIE'][depth_index] * \
-                                      self['SW'][depth_index])
+            buckles_parameter=np.nanmean(self['PHIE'][depth_index] * \
+                                         self['SW'][depth_index])
 
             ir_denom = (self['PHIE'][depth_index] / \
                        (1 - self['VCLAY'][depth_index]))
