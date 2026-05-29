@@ -14,6 +14,87 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import xml.etree.ElementTree as ET
 from matplotlib.backend_tools import ToolBase, ToolToggleBase
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+
+def _ask_curve_mapping(missing_curve, available_curves, alias_xml_path):
+    """
+    Show a dialog when a template curve is not found in the log.
+    Lets the user pick an available curve to use instead, and optionally
+    save the mapping to curve_alias.xml for future use.
+
+    Returns the chosen curve name, or None to skip the curve.
+    """
+    result = [None]
+
+    root = tk.Tk()
+    root.withdraw()  # hide the root, only show the dialog
+
+    dlg = tk.Toplevel(root)
+    dlg.title('Missing Curve')
+    dlg.resizable(False, False)
+    w, h = 460, 220
+    x = (root.winfo_screenwidth()  - w) // 2
+    y = (root.winfo_screenheight() - h) // 2
+    dlg.geometry(f'{w}x{h}+{x}+{y}')
+    dlg.attributes('-topmost', True)
+    dlg.lift()
+    dlg.focus_force()
+
+    pad = {'padx': 10, 'pady': 6}
+
+    tk.Label(dlg,
+             text=f'Curve  "{missing_curve}"  was not found in this log.',
+             font=('TkDefaultFont', 10, 'bold')).pack(**pad)
+
+    tk.Label(dlg,
+             text='Select an available curve to use instead, or click Skip:',
+             anchor='w').pack(fill='x', padx=10)
+
+    curve_var = tk.StringVar(value=available_curves[0] if available_curves else '')
+    combo = ttk.Combobox(dlg, textvariable=curve_var,
+                         values=sorted(available_curves),
+                         state='readonly', width=40)
+    combo.pack(**pad)
+
+    save_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(dlg, text='Save this mapping to curve_alias.xml (remembered next time)',
+                   variable=save_var).pack(anchor='w', padx=10)
+
+    def on_use():
+        chosen = curve_var.get()
+        if not chosen:
+            return
+        if save_var.get():
+            # add the chosen curve as an alias by direct text substitution
+            # to avoid reformatting the file
+            with open(alias_xml_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+            close_tag = f'</{missing_curve}>'
+            new_entry = f'        <{chosen}/>\n    {close_tag}'
+            if close_tag in content and f'<{chosen}/>' not in content:
+                content = content.replace(close_tag, new_entry)
+                with open(alias_xml_path, 'w', encoding='utf-8') as f:
+                    f.write(content)
+                print(f'Saved alias: {chosen} -> {missing_curve}')
+            elif close_tag not in content:
+                print(f'Warning: {missing_curve} not found in alias XML.')
+        result[0] = chosen
+        dlg.destroy()
+
+    def on_skip():
+        result[0] = None
+        dlg.destroy()
+
+    btn_frame = tk.Frame(dlg)
+    btn_frame.pack(pady=8)
+    tk.Button(btn_frame, text='Use Selected', width=14, command=on_use).pack(side='left', padx=8)
+    tk.Button(btn_frame, text='Skip Curve',   width=14, command=on_skip).pack(side='left', padx=8)
+
+    root.wait_window(dlg)
+    root.destroy()
+    return result[0]
 
 
 mpl.rcParams['backend'] = 'TkAgg'
@@ -174,6 +255,9 @@ class LogViewer(object):
         # stores bool to show downclick to edit curve
         self._edit_lock = False
 
+        # maps axis index -> list of (display_name, curve_name) tuples
+        self._track_curves = {}
+
         # display name to log column name dictionary
         self._display_name_to_curve_name = {}
 
@@ -188,6 +272,7 @@ class LogViewer(object):
         }
 
         file_dir = os.path.dirname(__file__)
+        alias_xml_path = os.path.join(file_dir, 'data', 'curve_alias.xml')
         if template_xml_path is None and template_defaults is None:
             template_xml_path = os.path.join(file_dir, 'data',
                                             'default_raw_template.xml')
@@ -292,7 +377,7 @@ class LogViewer(object):
 
             if 'scale' in track.attrib:
                 scale = track.attrib['scale']
-                ax.set_xscale(scale, nonposx = 'clip')
+                ax.set_xscale(scale, nonpositive = 'clip')
 
             track_width = 1
             if 'width' in track.attrib:
@@ -368,8 +453,11 @@ class LogViewer(object):
                     curve_name = curve.attrib['curve_name']
 
                     if curve_name not in self.log.keys():
-                        raise ValueError('Curve %s not found in log.' \
-                                         % curve_name)
+                        chosen = _ask_curve_mapping(
+                            curve_name, list(self.log.keys()), alias_xml_path)
+                        if chosen is None:
+                            continue
+                        curve_name = chosen
 
                     if 'fill_color' not in curve.attrib:
                         raise ValueError('Curve fill_color must be \
@@ -426,8 +514,11 @@ class LogViewer(object):
                                    template at %s' % template_xml_path)
 
                     if curve_name not in self.log.keys():
-                        raise ValueError('Curve %s not found in log.' \
-                                         % curve_name)
+                        chosen = _ask_curve_mapping(
+                            curve_name, list(self.log.keys()), alias_xml_path)
+                        if chosen is None:
+                            continue
+                        curve_name = chosen
 
                     ### style and scale ###
 
@@ -725,6 +816,12 @@ class LogViewer(object):
                     self._edit_curve_lines[curve_name] = \
                                                      (curve_line, m, b)
 
+                    ax_idx = list(self.axes).index(ax)
+                    if ax_idx not in self._track_curves:
+                        self._track_curves[ax_idx] = []
+                    label = curve.attrib.get('display_name', curve_name)
+                    self._track_curves[ax_idx].append((label, curve_name))
+
                 if scale == 'log':
                     ax.xaxis.grid(True, which = 'both',color='#e0e0e0')
 
@@ -779,10 +876,12 @@ class LogViewer(object):
             plt.ylim((top, bottom))
 
         plt.gca().invert_yaxis()
-        self.fig.set_size_inches(11, 8.5)
+        n_tracks = max(len(self.axes) - 2, 1)
+        fig_width = max(11, n_tracks * 1.5)
+        self.fig.set_size_inches(fig_width, 8.5)
 
 
-    def show(self):
+    def show(self, edit_mode=False):
         """
         Calls matplotlib.pyplot.show() to display log viewer. It
         includes options in the toolbar to graphically edit
@@ -810,11 +909,11 @@ class LogViewer(object):
 
         if len(str(self.log.well['UWI'].value)) > 0:
             log_window_title = 'UWI: ' + str(self.log.well['UWI'].value)
-        elif len(self.log.well['API'].value) > 0:
+        elif 'API' in self.log.well and len(self.log.well['API'].value) > 0:
             log_window_title = 'API: ' + str(self.log.well['API'].value)
         else:
             log_window_title = 'Log Viewer'
-        self.fig.canvas.set_window_title(log_window_title)
+        self.fig.canvas.manager.set_window_title(log_window_title)
         # add edit tools
         tm = self.fig.canvas.manager.toolmanager
         tm.add_tool('Curve Edit', _CurveEditToggle)
@@ -826,19 +925,142 @@ class LogViewer(object):
         t = tm.get_tool('Bulk Shift')
         self.fig.canvas.manager.toolbar.add_tool(t, 'PetroPy')
 
+        # navigation buttons -- let the launcher loop (main.py) go back and
+        # forth between the plot, the template chooser, and the calc dialog.
+        # Wrapped so a backend that dislikes image-less tools can't break the
+        # viewer; closing the window with the X still falls back to the menu.
+        self.next_action = None
+        self.fig._petropy_viewer = self
+        try:
+            for nav_name, nav_cls in [('Recalc', _RecalcTool),
+                                      ('Template', _TemplateTool),
+                                      ('Open File', _OpenFileTool)]:
+                tm.add_tool(nav_name, nav_cls)
+                self.fig.canvas.manager.toolbar.add_tool(
+                    tm.get_tool(nav_name), 'Navigate')
+        except Exception as nav_err:
+            print('Note: navigation toolbar buttons unavailable (%s); '
+                  'close the window for the menu instead.' % nav_err)
+
         # remove non-useful tools
         self.fig.canvas.manager.toolmanager.remove_tool('forward')
         self.fig.canvas.manager.toolmanager.remove_tool('back')
         self.fig.canvas.manager.toolmanager.remove_tool('help')
 
+        self._mouse_button = None
+
         self.fig.canvas.mpl_connect('pick_event', self._curve_pick)
         self.fig.canvas.mpl_connect('button_press_event',
-                                    self._edit_lock_toggle)
+                                    self._mouse_button_press)
         self.fig.canvas.mpl_connect('button_release_event',
-                                    self._edit_lock_toggle)
+                                    self._mouse_button_release)
         self.fig.canvas.mpl_connect('motion_notify_event',
                                     self._draw_curve)
+        self.fig.canvas.mpl_connect('key_press_event', self._key_scroll)
+        self.fig.canvas.mpl_connect('scroll_event', self._scroll_zoom)
+        self.fig.canvas.mpl_connect('motion_notify_event', self._on_hover)
+
+        # annotation box for hover readout at top of figure
+        self._hover_text = self.fig.text(
+            0.5, 0.001, '', ha='center', va='bottom',
+            fontsize=8, family='monospace',
+            bbox=dict(boxstyle='round,pad=0.3', fc='lightyellow',
+                      ec='grey', alpha=0.85))
+
         plt.show()
+
+    def _on_hover(self, event):
+        """Show curve values at the current depth when hovering."""
+        if event.inaxes is None:
+            self._hover_text.set_text('')
+            self.fig.canvas.draw_idle()
+            return
+
+        depth = event.ydata
+        if depth is None:
+            return
+
+        # find closest depth index
+        idx = int(np.argmin(np.abs(self.log[0] - depth)))
+        actual_depth = self.log[0][idx]
+
+        # find which axis the mouse is in
+        ax_idx = list(self.axes).index(event.inaxes) \
+                 if event.inaxes in self.axes else None
+
+        parts = [f'Depth: {actual_depth:.1f} ft']
+
+        if ax_idx is not None and ax_idx in self._track_curves:
+            for display_name, curve_name in self._track_curves[ax_idx]:
+                if curve_name in self.log.keys():
+                    val = self.log[curve_name][idx]
+                    if np.isnan(val):
+                        parts.append(f'{display_name}: --')
+                    else:
+                        parts.append(f'{display_name}: {val:.3g}')
+
+        self._hover_text.set_text('   |   '.join(parts))
+        self.fig.canvas.draw_idle()
+
+    def _mouse_button_press(self, event):
+        """Track which mouse button is held and forward to edit toggle."""
+        self._mouse_button = event.button
+        self._edit_lock_toggle(event)
+
+    def _mouse_button_release(self, event):
+        """Clear held mouse button and forward to edit toggle."""
+        self._mouse_button = None
+        self._edit_lock_toggle(event)
+
+    def _key_scroll(self, event):
+        """Page Up / Page Down to scroll depth axis by one page."""
+        ax = self.axes[1]
+        bottom, top = ax.get_ylim()
+        page = bottom - top
+        min_depth = np.nanmin(self.log[0])
+        max_depth = np.nanmax(self.log[0])
+        if event.key == 'pagedown':
+            new_bottom = min(bottom + page, max_depth)
+            new_top = new_bottom - page
+            ax.set_ylim(new_bottom, new_top)
+        elif event.key == 'pageup':
+            new_top = max(top - page, min_depth)
+            new_bottom = new_top + page
+            ax.set_ylim(new_bottom, new_top)
+        else:
+            return
+        self.fig.canvas.draw()
+
+    def _scroll_zoom(self, event):
+        """
+        Scroll wheel behaviour depends on held mouse button:
+          Left button (1) held  -> zoom in/out
+          Right button (3) held -> scroll up/down
+          No button held        -> scroll up/down (default)
+        """
+        ax = self.axes[1]
+        bottom, top = ax.get_ylim()
+
+        if self._mouse_button == 1:
+            # left button held — zoom
+            depth = bottom - top
+            factor = 0.9 if event.button == 'up' else 1.1
+            new_depth = depth * factor
+            center = (bottom + top) / 2
+            ax.set_ylim(center + new_depth / 2, center - new_depth / 2)
+        else:
+            # right button held or no button — scroll
+            min_depth = np.nanmin(self.log[0])
+            max_depth = np.nanmax(self.log[0])
+            step = (bottom - top) * 0.2
+            if event.button == 'up':
+                new_top = max(top - step, min_depth)
+                ax.set_ylim(new_top + (bottom - top), new_top)
+            else:
+                new_bottom = min(bottom + step, max_depth)
+                ax.set_ylim(new_bottom, new_bottom - (bottom - top))
+
+        self.fig.canvas.draw()
 
 
     def _curve_pick(self, event):
@@ -1008,6 +1230,50 @@ class _BulkShiftToggle(ToolToggleBase):
                                               'edgecolor': 'white',
                                               'alpha': 0})
                     obj.fig.canvas.draw()
+
+
+class _NavToolBase(ToolBase):
+    """
+    Base class for launcher navigation buttons. Records the requested
+    action on the owning LogViewer and closes the figure so control
+    returns to the launcher loop in main.py.
+    """
+
+    _action = None
+
+    def trigger(self, sender, event, data=None):
+        fig = None
+        tmgr = getattr(self, 'toolmanager', None)
+        if tmgr is not None and getattr(tmgr, 'canvas', None) is not None:
+            fig = tmgr.canvas.figure
+        if fig is None:
+            fig = getattr(self, 'figure', None)
+        viewer = getattr(fig, '_petropy_viewer', None)
+        if viewer is not None:
+            viewer.next_action = self._action
+        if fig is not None:
+            plt.close(fig)
+
+
+class _RecalcTool(_NavToolBase):
+    description = 'Edit calculation parameters and re-run'
+    _action = 'recalc'
+    file_dir = os.path.dirname(__file__)
+    image = os.path.join(file_dir, 'data', 'images', 'recalc.png')
+
+
+class _TemplateTool(_NavToolBase):
+    description = 'Change the log plot template / size'
+    _action = 'template'
+    file_dir = os.path.dirname(__file__)
+    image = os.path.join(file_dir, 'data', 'images', 'template.png')
+
+
+class _OpenFileTool(_NavToolBase):
+    description = 'Open a different LAS file'
+    _action = 'newfile'
+    file_dir = os.path.dirname(__file__)
+    image = os.path.join(file_dir, 'data', 'images', 'openfile.png')
 
 
 class _PetroPyAxes(mpl.axes.Axes):
